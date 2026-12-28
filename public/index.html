@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>TEN</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    font-family: "Hiragino Mincho ProN", "Yu Mincho", Georgia, serif;
+    background: radial-gradient(120% 90% at 50% 40%, #fdfcf9 0%, #f2f0ea 70%, #e9e6dd 100%);
+    color: #1a1a1a; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #app { position: fixed; inset: 0; height: 100dvh; display: flex; flex-direction: column; }
+  .hidden { display: none !important; }
+  .card {
+    width: min(34vw, 150px); aspect-ratio: 5/7; border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: clamp(40px, 13vw, 64px); font-weight: 300; letter-spacing: .02em;
+    position: relative; flex: none;
+  }
+  .card.black { background: linear-gradient(160deg, #2b2b2e, #101012); color: #f5f3ec;
+    box-shadow: 0 18px 34px rgba(0,0,0,.28), inset 0 0 0 1px rgba(255,255,255,.14); }
+  .card.white { background: linear-gradient(160deg, #ffffff, #efede5); color: #161616;
+    box-shadow: 0 18px 34px rgba(0,0,0,.16), inset 0 0 0 1px rgba(0,0,0,.55); }
+  .card .inner { position: absolute; inset: 7px; border: 1px solid currentColor; opacity: .35; border-radius: 6px; pointer-events: none; }
+  .card.sink-down { transform: translateY(14px) scale(.925); opacity: .3; transition: transform .8s cubic-bezier(.22,1,.36,1), opacity .8s; }
+  .card.sink-up { transform: translateY(-14px) scale(.925); opacity: .3; transition: transform .8s cubic-bezier(.22,1,.36,1), opacity .8s; }
+  .card.winner { box-shadow: 0 18px 34px rgba(0,0,0,.22), inset 0 0 0 1.5px currentColor; }
+  #title { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2.2dvh; position: relative; }
+  #title h1 { font-size: clamp(30px, 9vw, 44px); font-weight: 300; letter-spacing: .55em; text-indent: .55em; }
+  #arrow { width: 26px; height: 56px; }
+  #arrow path { fill: none; stroke: #1a1a1a; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+    stroke-dasharray: 90; stroke-dashoffset: 90; animation: draw 1.5s ease-in-out infinite; }
+  @keyframes draw { 0% { stroke-dashoffset: 90; opacity: 0; } 15% { opacity: 1; }
+    70% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+  .corner { position: absolute; font-size: 13px; letter-spacing: .3em; padding: 14px 16px; cursor: pointer; background: none; border: none; font-family: inherit; color: #1a1a1a; }
+  .corner::after { content: ""; display: block; height: 1px; background: #1a1a1a; opacity: .5; margin-top: 4px; }
+  #btn-help { top: max(6px, env(safe-area-inset-top)); right: 4px; font-size: 18px; letter-spacing: 0; }
+  #btn-help::after { display: none; }
+  #btn-rank { bottom: max(10px, env(safe-area-inset-bottom)); left: 6px; }
+  #btn-room { bottom: max(10px, env(safe-area-inset-bottom)); right: 6px; }
+  #title-white { cursor: grab; }
+  #play { flex: 1; display: flex; flex-direction: column; align-items: center; padding: max(10px, env(safe-area-inset-top)) 12px max(8px, env(safe-area-inset-bottom)); }
+  .status { width: min(92vw, 420px); display: flex; align-items: center; gap: 12px; }
+  .gauge { display: flex; gap: 3px; flex: 1; }
+  .gauge i { height: 5px; flex: 1; background: #1a1a1a; opacity: .9; }
+  .gauge i.off { opacity: .14; }
+  .pool-num { font-size: 20px; min-width: 2ch; text-align: right; position: relative; }
+  .life { font-size: 13px; letter-spacing: .25em; min-width: 4.5ch; }
+  .delta { position: absolute; right: 0; top: -20px; font-size: 15px; opacity: 0; }
+  .delta.show { animation: delta 1s ease-out forwards; }
+  @keyframes delta { 0% { opacity: 0; transform: translateY(4px); } 25% { opacity: 1; } 100% { opacity: 0; transform: translateY(-8px); } }
+  #arena { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2.4dvh; width: 100%; position: relative; }
+  #match-flash { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: clamp(26px, 8vw, 40px); letter-spacing: .5em; text-indent: .5em; pointer-events: none; opacity: 0; }
+  #match-flash.show { animation: flash 1.4s ease-out forwards; }
+  @keyframes flash { 0% { opacity: 0; } 20% { opacity: 1; } 75% { opacity: 1; } 100% { opacity: 0; } }
+  #opp-label { font-size: 12px; letter-spacing: .35em; opacity: .65; height: 1.2em; }
+  #hand { height: 21dvh; display: flex; align-items: flex-end; justify-content: center; width: 100%; position: relative; }
+  .hand-card {
+    width: min(17vw, 76px); aspect-ratio: 5/7; border-radius: 8px; margin: 0 -9px;
+    background: linear-gradient(160deg, #ffffff, #efede5); color: #161616;
+    box-shadow: 0 10px 22px rgba(0,0,0,.16), inset 0 0 0 1px rgba(0,0,0,.55);
+    display: flex; align-items: flex-start; justify-content: center; padding-top: 10%;
+    font-size: clamp(24px, 7.5vw, 36px); font-weight: 300; cursor: grab; position: relative;
+    transition: transform .18s ease-out;
+  }
+  .hand-card.sel { transform: translateY(-26px); z-index: 3; }
+  .hand-card .up { position: absolute; top: -30px; left: 50%; transform: translateX(-50%); font-size: 16px; opacity: 0; }
+  .hand-card.sel .up { opacity: .8; animation: bob 1.2s ease-in-out infinite; }
+  @keyframes bob { 0%,100% { transform: translate(-50%,0); } 50% { transform: translate(-50%,-6px); } }
+  .wind { position: absolute; width: 2px; background: linear-gradient(to top, transparent, rgba(20,20,20,.55), transparent);
+    pointer-events: none; animation: wind .55s ease-out forwards; }
+  @keyframes wind { 0% { opacity: 0; transform: translateY(30px); } 30% { opacity: 1; } 100% { opacity: 0; transform: translateY(-90px); } }
+  #end { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px;
+    background: rgba(248,247,242,.72); backdrop-filter: blur(2px); z-index: 5; }
+  #end h2 { font-size: clamp(30px, 9vw, 46px); font-weight: 300; letter-spacing: .4em; text-indent: .4em; }
+  .text-btn { background: none; border: none; font-family: inherit; font-size: 15px; letter-spacing: .35em; text-indent: .35em;
+    padding: 10px 18px; cursor: pointer; color: #1a1a1a; border-bottom: 1px solid rgba(0,0,0,.55); }
+  #waiting-note { font-size: 11px; letter-spacing: .3em; opacity: .55; height: 1.2em; }
+  .sheet { position: fixed; inset: 0; background: rgba(20,20,20,.45); display: flex; align-items: flex-end; justify-content: center; z-index: 10; }
+  .sheet .panel { background: #fbfaf6; width: min(100vw, 480px); max-height: 86dvh; overflow-y: auto;
+    border-radius: 18px 18px 0 0; padding: 26px 28px calc(26px + env(safe-area-inset-bottom)); }
+  .sheet h3 { font-weight: 400; letter-spacing: .3em; font-size: 15px; margin: 18px 0 10px; }
+  .sheet h3:first-child { margin-top: 0; }
+  .sheet p, .sheet li { font-size: 14px; line-height: 1.9; font-family: "Hiragino Kaku Gothic ProN", sans-serif; }
+  .sheet ul { padding-left: 1.2em; }
+  .rank-row { display: flex; justify-content: space-between; padding: 7px 2px; border-bottom: 1px solid rgba(0,0,0,.12); font-size: 16px; letter-spacing: .2em; }
+  .sheet input { font-family: inherit; font-size: 22px; letter-spacing: .4em; text-align: center; width: 100%;
+    padding: 10px; border: none; border-bottom: 1px solid #1a1a1a; background: transparent; text-transform: uppercase; outline: none; }
+  .sheet .row { display: flex; gap: 18px; justify-content: center; margin-top: 20px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="title">
+    <button class="corner" id="btn-help">?</button>
+    <div class="card black"><div class="inner"></div></div>
+    <h1>TEN</h1>
+    <svg id="arrow" viewBox="0 0 26 56"><path d="M13 54 L13 6 M4 16 L13 4 L22 16"/></svg>
+    <div class="card white" id="title-white"><div class="inner"></div></div>
+    <button class="corner" id="btn-rank">RANK</button>
+    <button class="corner" id="btn-room">ROOM</button>
+  </div>
+  <div id="play" class="hidden">
+    <div class="status">
+      <span class="life" id="opp-life"></span>
+      <div class="gauge" id="opp-gauge"></div>
+      <span class="pool-num"><span id="opp-pool">10</span><span class="delta" id="opp-delta"></span></span>
+    </div>
+    <div id="arena">
+      <div id="opp-label"></div>
+      <div class="card black" id="opp-card"><div class="inner"></div><span id="opp-num"></span></div>
+      <div class="card white" id="my-card"><div class="inner"></div><span id="my-num"></span></div>
+      <div id="waiting-note"></div>
+      <div id="match-flash">MATCH</div>
+      <div id="end" class="hidden">
+        <h2 id="end-text"></h2>
+        <button class="text-btn" id="btn-again">AGAIN</button>
+        <button class="text-btn" id="btn-home">HOME</button>
+      </div>
+    </div>
+    <div class="status">
+      <span class="life" id="my-life"></span>
+      <div class="gauge" id="my-gauge"></div>
+      <span class="pool-num"><span id="my-pool">10</span><span class="delta" id="my-delta"></span></span>
+    </div>
+    <div id="hand"></div>
+  </div>
+</div>
+<div class="sheet hidden" id="sheet-rank"><div class="panel">
+  <h3>RANK</h3>
+  <div id="rank-list"></div>
+  <h3>NAME</h3>
+  <input id="name-input" maxlength="3" placeholder="ABC" autocomplete="off">
+  <div class="row"><button class="text-btn" id="name-save">SAVE</button>
+  <button class="text-btn sheet-close">CLOSE</button></div>
+</div></div>
+<div class="sheet hidden" id="sheet-room"><div class="panel">
+  <h3>ROOM</h3>
+  <p>同じ4桁の数字を入れた相手と対戦します。</p>
+  <input id="room-input" maxlength="4" inputmode="numeric" placeholder="0000" autocomplete="off">
+  <div class="row"><button class="text-btn" id="room-join">JOIN</button>
+  <button class="text-btn sheet-close">CLOSE</button></div>
+</div></div>
+<div class="sheet hidden" id="sheet-help"><div class="panel">
+  <h3>取扱説明</h3>
+  <ul>
+    <li>タイトルの白いカードを上にスワイプするとランダムマッチ開始。相手が見つかるまではCPUと対戦します。</li>
+    <li>ROOMは同じ4桁の数字を入れた相手と対戦できます。</li>
+    <li>カードはタップで選択、上にスワイプで出します。</li>
+    <li>RANKはオンライン対戦の連勝ランキング（上位10）。名前は英字3文字です。</li>
+  </ul>
+  <h3>ルール説明</h3>
+  <ul>
+    <li>持ち点10、ライフ3。毎回、残りの持ち点以下の数字を同時に出します。</li>
+    <li>大きい数字が勝ち、負けた側のライフが1減ります。同点はライフが減りません。</li>
+    <li>出した数字の分だけ、両者の持ち点が減ります。</li>
+    <li>相手のライフを0にすれば勝ち。両者の持ち点が0になったら、ライフが多い方の勝ち、同点は引き分けです。</li>
+  </ul>
+  <div class="row"><button class="text-btn sheet-close">CLOSE</button></div>
+</div></div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let playerId = null, es = null, view = null;
+let selected = 1, locked = false, lastRevealSeq = 0, wasWaiting = false;
+let myName = localStorage.getItem('ten-name') || '';
+function gauge(el, pool) {
+  el.innerHTML = '';
+  for (let i = 0; i < 10; i++) {
+    const seg = document.createElement('i');
+    if (i >= pool) seg.className = 'off';
+    el.appendChild(seg);
+  }
+}
+function lifeText(n) { return '◆'.repeat(Math.max(0, n)) + '◇'.repeat(Math.max(0, 3 - n)); }
+function renderStatus(v, useBefore) {
+  const r = v.reveal;
+  const myPool = useBefore && r ? r.poolsBefore[0] : v.you.pool;
+  const oppPool = useBefore && r ? r.poolsBefore[1] : v.opp.pool;
+  const myLife = useBefore && r ? r.livesBefore[0] : v.you.life;
+  const oppLife = useBefore && r ? r.livesBefore[1] : v.opp.life;
+  gauge($('my-gauge'), myPool); gauge($('opp-gauge'), oppPool);
+  $('my-pool').textContent = myPool; $('opp-pool').textContent = oppPool;
+  $('my-life').textContent = lifeText(myLife); $('opp-life').textContent = lifeText(oppLife);
+  $('opp-label').textContent = v.opp.isCpu ? 'CPU' : (v.opp.name || 'PLAYER');
+  $('waiting-note').textContent = v.waiting ? (v.code ? 'ROOM ' + v.code : 'WAITING') : '';
+}
+function renderHand(v) {
+  const hand = $('hand');
+  hand.innerHTML = '';
+  if (v.phase !== 'playing' || v.yourSubmitted) return;
+  const pool = v.you.pool;
+  const nums = pool <= 0 ? [0] : Array.from({ length: pool }, (_, i) => i + 1);
+  if (!nums.includes(selected)) selected = nums[0];
+  for (const n of nums) {
+    const c = document.createElement('div');
+    c.className = 'hand-card' + (n === selected ? ' sel' : '');
+    c.innerHTML = '<span class="up">↑</span>' + n;
+    c.dataset.num = n;
+    attachSwipe(c, () => play(n), () => { selected = n; renderHand(view); });
+    hand.appendChild(c);
+  }
+}
+function spawnWind(x, y) {
+  for (let i = 0; i < 7; i++) {
+    const w = document.createElement('div');
+    w.className = 'wind';
+    const len = 70 + Math.random() * 110;
+    w.style.height = len + 'px';
+    w.style.left = (x - 42 + i * 14) + 'px';
+    w.style.top = (y - len) + 'px';
+    document.body.appendChild(w);
+    setTimeout(() => w.remove(), 600);
+  }
+}
+function attachSwipe(el, onSwipe, onTap) {
+  let startY = null, moved = false;
+  el.addEventListener('pointerdown', (e) => {
+    startY = e.clientY; moved = false;
+    el.setPointerCapture(e.pointerId);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (startY === null) return;
+    const dy = e.clientY - startY;
+    if (Math.abs(dy) > 8) moved = true;
+    if (dy < 0) el.style.transform = 'translateY(' + Math.max(dy, -90) + 'px)';
+  });
+  const end = (e) => {
+    if (startY === null) return;
+    const dy = e.clientY - startY;
+    el.style.transform = '';
+    startY = null;
+    if (dy < -56) { spawnWind(e.clientX, e.clientY + 40); onSwipe(); }
+    else if (!moved && onTap) onTap();
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', () => { el.style.transform = ''; startY = null; });
+}
+async function api(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  return r.json();
+}
+async function start(mode, code) {
+  closeSheets();
+  const v = await api('/api/join', { mode, code, name: myName });
+  if (v.error) { alert(v.error); return; }
+  playerId = v.playerId;
+  $('title').classList.add('hidden');
+  $('play').classList.remove('hidden');
+  lastRevealSeq = 0; wasWaiting = v.waiting;
+  if (es) es.close();
+  es = new EventSource('/api/events?playerId=' + playerId);
+  es.onmessage = (ev) => onView(JSON.parse(ev.data));
+  onView(v);
+}
+function onView(v) {
+  view = v;
+  if (wasWaiting && !v.waiting && v.type === 'human') {
+    const f = $('match-flash');
+    f.classList.remove('show'); void f.offsetWidth; f.classList.add('show');
+  }
+  wasWaiting = v.waiting;
+  if (v.phase === 'reveal' && v.reveal && v.reveal.seq !== lastRevealSeq) {
+    lastRevealSeq = v.reveal.seq;
+    locked = true;
+    $('opp-num').textContent = v.reveal.oppBid;
+    $('my-num').textContent = v.reveal.yourBid;
+    const oc = $('opp-card'), mc = $('my-card');
+    oc.className = 'card black'; mc.className = 'card white';
+    renderStatus(v, true);
+    renderHand(v);
+    requestAnimationFrame(() => {
+      if (v.reveal.result === 'you') { mc.classList.add('winner'); oc.classList.add('sink-up'); }
+      else if (v.reveal.result === 'opp') { oc.classList.add('winner'); mc.classList.add('sink-down'); }
+    });
+    setTimeout(() => {
+      renderStatus(v, false);
+      showDelta('my-delta', v.reveal.yourBid);
+      showDelta('opp-delta', v.reveal.oppBid);
+      locked = false;
+    }, 1000);
+    return;
+  }
+  if (v.phase === 'playing') {
+    if (!v.yourSubmitted) { $('opp-num').textContent = ''; $('my-num').textContent = ''; }
+    $('opp-card').className = 'card black';
+    $('my-card').className = 'card white';
+    $('end').classList.add('hidden');
+  }
+  renderStatus(v, false);
+  renderHand(v);
+  if (v.phase === 'ended') {
+    $('end-text').textContent = v.winner === 'you' ? 'VICTORY' : v.winner === 'opp' ? 'DEFEAT' : 'DRAW';
+    $('end').classList.remove('hidden');
+  }
+  renderRanking(v.ranking);
+}
+function showDelta(id, n) {
+  if (!n) return;
+  const el = $(id);
+  el.textContent = '−' + n;
+  el.classList.remove('show'); void el.offsetWidth; el.classList.add('show');
+}
+async function play(n) {
+  if (locked || !view || view.phase !== 'playing' || view.yourSubmitted) return;
+  locked = true;
+  $('my-num').textContent = n;
+  $('hand').innerHTML = '';
+  await api('/api/move', { playerId, bid: n });
+  locked = false;
+}
+function renderRanking(list) {
+  const el = $('rank-list');
+  if (!list || !list.length) { el.innerHTML = '<p>—</p>'; return; }
+  el.innerHTML = list.map((r, i) =>
+    '<div class="rank-row"><span>' + (i + 1) + '. ' + r.name + '</span><span>' + r.streak + '</span></div>').join('');
+}
+function closeSheets() { document.querySelectorAll('.sheet').forEach((s) => s.classList.add('hidden')); }
+document.querySelectorAll('.sheet-close').forEach((b) => b.addEventListener('click', closeSheets));
+document.querySelectorAll('.sheet').forEach((s) => s.addEventListener('click', (e) => { if (e.target === s) closeSheets(); }));
+$('btn-help').addEventListener('click', () => $('sheet-help').classList.remove('hidden'));
+$('btn-room').addEventListener('click', () => $('sheet-room').classList.remove('hidden'));
+$('btn-rank').addEventListener('click', async () => {
+  $('name-input').value = myName;
+  const r = await (await fetch('/api/ranking')).json();
+  renderRanking(r.ranking);
+  $('sheet-rank').classList.remove('hidden');
+});
+$('name-save').addEventListener('click', async () => {
+  const name = $('name-input').value.trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(name)) { alert('英字3文字で入力してください'); return; }
+  myName = name; localStorage.setItem('ten-name', name);
+  if (playerId) await api('/api/name', { playerId, name });
+  closeSheets();
+});
+$('room-join').addEventListener('click', () => {
+  const code = $('room-input').value.trim();
+  if (!/^\d{4}$/.test(code)) { alert('4桁の数字を入力してください'); return; }
+  start('room', code);
+});
+attachSwipe($('title-white'), () => start('random'), null);
+$('btn-again').addEventListener('click', async () => { await api('/api/rematch', { playerId }); });
+$('btn-home').addEventListener('click', async () => {
+  if (playerId) await api('/api/leave', { playerId });
+  if (es) es.close();
+  playerId = null; view = null;
+  $('play').classList.add('hidden');
+  $('title').classList.remove('hidden');
+});
+window.addEventListener('beforeunload', () => {
+  if (playerId) navigator.sendBeacon('/api/leave', JSON.stringify({ playerId }));
+});
+</script>
+</body>
+</html>
