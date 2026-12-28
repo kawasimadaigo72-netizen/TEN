@@ -1,4 +1,20 @@
-// TEN — dependency-free Node.js server (standard library only).
+// TEN — external-hosting port of the online version.
+//
+// The frontend in public/ is the online version's built client,
+// byte for byte: same screens, animation, and controls. It talks
+// to this server exactly the way it talked to the online host —
+// POST ./actions with { action, args } and a { data } reply — so
+// nothing in the client had to change.
+//
+// The action logic below is the online version's server logic
+// carried over as-is: random matches and four-digit room codes,
+// server-side judging, a committed number never sent to the
+// opponent until both sides are in, reconnect by device token,
+// rematch, timeout claim, and the win-streak ranking. Only the
+// storage differs: matches live in memory and rankings in
+// rankings.json, instead of the online version's database.
+//
+// Dependency-free Node.js (standard library only).
 // Start: node server.js   (PORT env var respected, default 3000)
 'use strict';
 const http = require('http');
@@ -10,220 +26,659 @@ const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, 'public');
 const RANK_FILE = path.join(__dirname, 'rankings.json');
 
-// ---------- ranking (win streaks, persisted to rankings.json) ----------
-let streaks = {}; // name -> current streak
-try { streaks = JSON.parse(fs.readFileSync(RANK_FILE, 'utf8')) || {}; } catch (e) { streaks = {}; }
-function saveStreaks() {
-  try { fs.writeFileSync(RANK_FILE, JSON.stringify(streaks)); } catch (e) { /* read-only fs: keep in memory */ }
-}
-function rankingList() {
-  return Object.entries(streaks)
-    .filter(([, s]) => s > 0)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
-    .map(([name, streak]) => ({ name, streak }));
-}
-const validName = (n) => typeof n === 'string' && /^[A-Z]{3}$/.test(n);
+const POINTS = 10;
+const LIFE = 3;
+// A waiting random match is only offered while its host is around.
+const QUEUE_FRESH_MS = 30_000;
+// How long the opponent must be gone before a timeout win can be claimed.
+const TIMEOUT_MS = 45_000;
+const CODE_CHARS = '0123456789'; // room codes are four digits
+// Brute-force guard for the 10,000 possible codes: a token locks
+// out after a few misses, total misses per minute are capped, and
+// a room code only works while its host is actually around.
+const JOIN_FAIL_LIMIT = 8;
+const JOIN_FAIL_WINDOW_MS = 10 * 60_000;
+const JOIN_GLOBAL_FAIL_LIMIT = 60;
+const JOIN_GLOBAL_WINDOW_MS = 60_000;
+const ROOM_HOST_FRESH_MS = 15 * 60_000;
 
-// ---------- game state ----------
-const players = new Map(); // id -> {id,name,matchId,res,disconnectedAt}
-const matches = new Map(); // id -> match
-let randomWaiting = null;  // playerId waiting for a random human opponent
-const roomWaiting = new Map(); // code -> playerId
+// ---------- storage (in memory; rankings also on disk) ----------
+const matches = new Map(); // id -> match row, same fields as online
+let nextMatchId = 1;
+let roomJoinAttempts = []; // { tokenHash, createdAt }
+const rankings = new Map(); // tokenHash -> { tokenHash, name, currentStreak, bestStreak, updatedAt }
 
-const uid = () => crypto.randomBytes(8).toString('hex');
-
-function newMatch(type, p0, p1, waitingFor, code) {
-  const m = {
-    id: uid(), type, players: [p0, p1], // p1 === 'CPU' for cpu matches
-    pools: [10, 10], lives: [3, 3], bids: [null, null],
-    history: [], phase: 'playing', reveal: null, revealSeq: 0,
-    winner: null, rematch: [false, false], waitingFor: waitingFor || null,
-    code: code || null, streakApplied: false, claimTimer: null,
-  };
-  matches.set(m.id, m);
-  for (const pid of m.players) {
-    if (pid !== 'CPU' && players.has(pid)) players.get(pid).matchId = m.id;
+try {
+  const saved = JSON.parse(fs.readFileSync(RANK_FILE, 'utf8'));
+  if (Array.isArray(saved)) {
+    for (const r of saved) {
+      if (r && typeof r.tokenHash === 'string') {
+        rankings.set(r.tokenHash, {
+          tokenHash: r.tokenHash,
+          name: typeof r.name === 'string' ? r.name : null,
+          currentStreak: Number(r.currentStreak) || 0,
+          bestStreak: Number(r.bestStreak) || 0,
+          updatedAt: Number(r.updatedAt) || 0,
+        });
+      }
+    }
+  } else if (saved && typeof saved === 'object') {
+    // Legacy format from the earlier external build: name -> streak.
+    for (const [name, streak] of Object.entries(saved)) {
+      if (/^[A-Z]{3}$/.test(name) && Number(streak) > 0) {
+        rankings.set('legacy:' + name, {
+          tokenHash: 'legacy:' + name,
+          name,
+          currentStreak: Number(streak),
+          bestStreak: Number(streak),
+          updatedAt: 0,
+        });
+      }
+    }
   }
-  return m;
+} catch (e) { /* no rankings yet */ }
+
+function saveRankings() {
+  try {
+    fs.writeFileSync(RANK_FILE, JSON.stringify([...rankings.values()]));
+  } catch (e) { /* read-only fs: keep in memory */ }
 }
 
-function viewFor(pid) {
-  const p = players.get(pid);
-  if (!p || !p.matchId) return null;
-  const m = matches.get(p.matchId);
-  if (!m) return null;
-  const i = m.players.indexOf(pid);
-  const j = 1 - i;
-  const oppId = m.players[j];
-  const opp = oppId === 'CPU' ? null : players.get(oppId);
+// ---------- helpers, same as the online server ----------
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function cleanName(name) {
+  const trimmed = (name ?? '').trim().slice(0, 24);
+  return trimmed ? trimmed : null;
+}
+
+function seatOf(row, hash) {
+  if (row.p1Token === hash) return 'p1';
+  if (row.p2Token === hash) return 'p2';
+  return null;
+}
+
+function toState(row, seat, now) {
+  const me = seat === 'p1';
+  const oppSeenAt = me ? row.p2SeenAt : row.p1SeenAt;
+  const oppPresent = me ? row.p2Token !== null : true;
   return {
-    playerId: pid, matchId: m.id, type: m.type,
-    waiting: !!m.waitingFor, code: m.code,
-    you: { pool: m.pools[i], life: m.lives[i], name: p.name || '' },
-    opp: {
-      pool: m.pools[j], life: m.lives[j],
-      name: oppId === 'CPU' ? 'CPU' : (opp && opp.name) || '',
-      isCpu: oppId === 'CPU',
-      connected: oppId === 'CPU' ? true : !!(opp && opp.res),
+    ok: true,
+    matchId: row.id,
+    code: row.code,
+    status: row.status,
+    seat,
+    round: row.round,
+    me: {
+      pool: me ? row.p1Pool : row.p2Pool,
+      life: me ? row.p1Life : row.p2Life,
+      bidSubmitted: (me ? row.p1Bid : row.p2Bid) !== null,
+      bid: me ? row.p1Bid : row.p2Bid,
+      rematch: (me ? row.p1Rematch : row.p2Rematch) === 1,
     },
-    phase: m.phase,
-    yourSubmitted: m.bids[i] !== null,
-    oppSubmitted: m.bids[j] !== null, // never leaks the opponent's number
-    reveal: m.reveal ? {
-      seq: m.revealSeq,
-      yourBid: m.reveal.bids[i], oppBid: m.reveal.bids[j],
-      result: m.reveal.winner === null ? 'draw' : (m.reveal.winner === i ? 'you' : 'opp'),
-      poolsBefore: [m.reveal.poolsBefore[i], m.reveal.poolsBefore[j]],
-      livesBefore: [m.reveal.livesBefore[i], m.reveal.livesBefore[j]],
-      poolsAfter: [m.reveal.poolsAfter[i], m.reveal.poolsAfter[j]],
-      livesAfter: [m.reveal.livesAfter[i], m.reveal.livesAfter[j]],
-    } : null,
-    winner: m.winner === null ? null : (m.winner === 'draw' ? 'draw' : (m.winner === i ? 'you' : 'opp')),
-    rematchYou: m.rematch[i], rematchOpp: m.rematch[j],
-    ranking: rankingList(),
+    opp: {
+      present: oppPresent,
+      name: me ? row.p2Name : row.p1Name,
+      pool: me ? row.p2Pool : row.p1Pool,
+      life: me ? row.p2Life : row.p1Life,
+      // Only that a card is down — never the number itself.
+      bidSubmitted: (me ? row.p2Bid : row.p1Bid) !== null,
+      rematch: (me ? row.p2Rematch : row.p1Rematch) === 1,
+      awaySec:
+        oppPresent && oppSeenAt !== null
+          ? Math.max(0, Math.floor((now - oppSeenAt) / 1000))
+          : null,
+    },
+    reveal:
+      row.revealP1Bid !== null &&
+      row.revealP2Bid !== null &&
+      row.revealRound !== null
+        ? {
+            seq: row.revealSeq,
+            round: row.revealRound,
+            myBid: me ? row.revealP1Bid : row.revealP2Bid,
+            oppBid: me ? row.revealP2Bid : row.revealP1Bid,
+          }
+        : null,
+    winner:
+      row.winner === null
+        ? null
+        : row.winner === 'draw'
+          ? 'draw'
+          : row.winner === seat
+            ? 'me'
+            : 'opp',
+    endReason: row.endReason,
   };
 }
 
-function send(pid) {
-  const p = players.get(pid);
-  if (!p || !p.res) return;
-  const v = viewFor(pid);
-  if (v) p.res.write('data: ' + JSON.stringify(v) + '\n\n');
-}
-function sendMatch(m) {
-  for (const pid of m.players) if (pid !== 'CPU') send(pid);
+// Record that this seat is still here; drives presence and timeouts.
+function touch(row, seat, now) {
+  if (seat === 'p1') row.p1SeenAt = now;
+  else row.p2SeenAt = now;
 }
 
-// ---------- CPU ----------
-// history entries: {cpu, opp}
-function cpuBid(m) {
-  const pool = m.pools[1], oppPool = m.pools[0];
-  const life = m.lives[1], oppLife = m.lives[0];
-  const hist = m.history;
-  if (pool <= 0) return 0;
-  if (oppPool <= 0) return 1;                       // chip away at a dry opponent
-  if (oppPool + 1 <= pool && oppLife === 1) return oppPool + 1; // guaranteed finish
-  if (oppPool === 1) return 1;                      // drain the last point
-  // reserve the last point unless finishing
-  let cap = Math.max(1, pool - 1);
-  if (pool < oppPool) cap = Math.min(cap, Math.max(1, Math.ceil(pool / 2))); // preserve when behind
-  let bid;
-  const n = hist.length;
-  if (n < 2) {
-    bid = 1 + Math.floor(Math.random() * 2);        // probe small early (1-2)
-  } else if (hist[n - 1].opp === hist[n - 2].opp) {
-    bid = hist[n - 1].opp + 1;                      // counter a repeated number
+// A match the caller is already seated in and can resume, if any.
+function resumable(hash) {
+  const rows = [...matches.values()]
+    .filter(
+      (r) =>
+        r.status !== 'finished' &&
+        (r.p1Token === hash || r.p2Token === hash),
+    )
+    .sort((a, b) => a.id - b.id);
+  // A live game outranks a waiting room the player may have left open.
+  const row = rows.find((r) => r.status === 'playing') ?? rows[0];
+  if (!row) return null;
+  const seat = seatOf(row, hash);
+  return seat ? { row, seat } : null;
+}
+
+function dropOwnWaiting(hash, exceptId) {
+  for (const row of [...matches.values()]) {
+    if (
+      row.status === 'waiting' &&
+      row.p1Token === hash &&
+      row.id !== exceptId
+    ) {
+      matches.delete(row.id);
+    }
+  }
+}
+
+// Two pages opened at the same moment can both land in the queue
+// before either sees the other. While waiting, the younger entry
+// joins the older one, so polling alone completes the match.
+function tryMatchWaiting(row, hash, now) {
+  if (row.status !== 'waiting' || row.code !== null || row.p2Token !== null) {
+    return null;
+  }
+  const candidates = [...matches.values()]
+    .filter(
+      (r) =>
+        r.status === 'waiting' &&
+        r.code === null &&
+        r.p2Token === null &&
+        r.p1Token !== hash &&
+        r.id < row.id &&
+        r.p1SeenAt > now - QUEUE_FRESH_MS,
+    )
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .slice(0, 5);
+  for (const candidate of candidates) {
+    if (candidate.p2Token === null && candidate.status === 'waiting') {
+      candidate.p2Token = hash;
+      candidate.p2Name = row.p1Name;
+      candidate.p2SeenAt = now;
+      candidate.status = 'playing';
+      candidate.updatedAt = now;
+      if (row.status === 'waiting' && row.p2Token === null) {
+        matches.delete(row.id);
+      }
+      return { row: candidate, seat: 'p2' };
+    }
+  }
+  return null;
+}
+
+function newMatch(hash, name, code, now) {
+  const row = {
+    id: nextMatchId++,
+    code,
+    status: 'waiting',
+    p1Token: hash,
+    p2Token: null,
+    p1Name: name,
+    p2Name: null,
+    round: 1,
+    p1Pool: POINTS,
+    p2Pool: POINTS,
+    p1Life: LIFE,
+    p2Life: LIFE,
+    p1Bid: null,
+    p2Bid: null,
+    revealSeq: 0,
+    revealP1Bid: null,
+    revealP2Bid: null,
+    revealRound: null,
+    winner: null,
+    endReason: null,
+    p1Rematch: 0,
+    p2Rematch: 0,
+    p1SeenAt: now,
+    p2SeenAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  matches.set(row.id, row);
+  return row;
+}
+
+// Count a finished online match into both players' win streaks.
+// A loss or draw ends a streak; only a win by play (life or pool)
+// extends one, so abandoning a game cannot farm the ranking.
+function recordResult(row, winner, endReason, now) {
+  const apply = (tokenHash, outcome) => {
+    if (!tokenHash) return;
+    const existing = rankings.get(tokenHash);
+    const current =
+      outcome === 'win' && (endReason === 'life' || endReason === 'pool')
+        ? (existing?.currentStreak ?? 0) + 1
+        : 0;
+    const best = Math.max(existing?.bestStreak ?? 0, current);
+    rankings.set(tokenHash, {
+      tokenHash,
+      name: existing?.name ?? null,
+      currentStreak: current,
+      bestStreak: best,
+      updatedAt: now,
+    });
+  };
+  if (winner === 'draw') {
+    apply(row.p1Token, 'draw');
+    apply(row.p2Token, 'draw');
   } else {
-    const r = Math.random();
-    bid = r < 0.3 ? 1 : r < 0.7 ? 2 : 3;           // mix 1/2/3
-    if (oppLife === 1 && Math.random() < 0.6) bid = Math.min(pool, Math.max(3, oppPool)); // todome read
+    apply(winner === 'p1' ? row.p1Token : row.p2Token, 'win');
+    apply(winner === 'p1' ? row.p2Token : row.p1Token, 'lose');
   }
-  if (life === 1 && bid === 1 && pool >= 2) bid = 2; // backwater: avoid 1
-  return Math.max(1, Math.min(cap, bid));
+  saveRankings();
 }
 
-// ---------- match flow ----------
-function applyStreaks(m) {
-  if (m.type !== 'human' || m.streakApplied) return;
-  m.streakApplied = true;
-  const names = m.players.map((pid) => (players.get(pid) || {}).name || '');
-  if (m.winner === 'draw') {
-    for (const n of names) if (validName(n)) streaks[n] = 0;
-  } else if (typeof m.winner === 'number') {
-    const w = names[m.winner], l = names[1 - m.winner];
-    if (validName(w)) streaks[w] = (streaks[w] || 0) + 1;
-    if (validName(l)) streaks[l] = 0;
-  }
-  saveStreaks();
-}
-
-function resolveRound(m) {
-  const bids = [m.bids[0], m.bids[1]];
-  const poolsBefore = [...m.pools], livesBefore = [...m.lives];
-  let winner = null;
-  if (bids[0] > bids[1]) winner = 0;
-  else if (bids[1] > bids[0]) winner = 1;
-  m.pools = [m.pools[0] - bids[0], m.pools[1] - bids[1]];
-  if (winner !== null) m.lives[1 - winner] -= 1;
-  m.history.push(m.type === 'cpu' ? { cpu: bids[1], opp: bids[0] } : { a: bids[0], b: bids[1] });
-  m.revealSeq += 1;
-  m.reveal = {
-    bids, winner, poolsBefore, livesBefore,
-    poolsAfter: [...m.pools], livesAfter: [...m.lives],
+function rankingFor(hash) {
+  const rows = [...rankings.values()]
+    .filter((r) => r.name !== null && r.bestStreak > 0)
+    .sort((a, b) => b.bestStreak - a.bestStreak || a.updatedAt - b.updatedAt)
+    .slice(0, 10);
+  const me = rankings.get(hash);
+  return {
+    ok: true,
+    top: rows.map((r, i) => ({
+      rank: i + 1,
+      name: r.name ?? '???',
+      streak: r.bestStreak,
+    })),
+    me: {
+      name: me?.name ?? null,
+      current: me?.currentStreak ?? 0,
+      best: me?.bestStreak ?? 0,
+    },
   };
-  m.phase = 'reveal';
-  // decide the game
-  let ended = false;
-  if (m.lives[0] <= 0) { m.winner = 1; ended = true; }
-  else if (m.lives[1] <= 0) { m.winner = 0; ended = true; }
-  else if (m.pools[0] <= 0 && m.pools[1] <= 0) {
-    m.winner = m.lives[0] === m.lives[1] ? 'draw' : (m.lives[0] > m.lives[1] ? 0 : 1);
-    ended = true;
+}
+
+// ---------- argument checks (same limits as the online server) ----------
+function badArgs() {
+  const err = new Error('bad request');
+  err.status = 400;
+  throw err;
+}
+function tokenArg(args) {
+  if (
+    !args ||
+    typeof args.token !== 'string' ||
+    args.token.length < 16 ||
+    args.token.length > 128
+  ) {
+    badArgs();
   }
-  sendMatch(m);
-  setTimeout(() => {
-    m.bids = [null, null];
-    if (ended) {
-      m.phase = 'ended';
-      applyStreaks(m);
-    } else {
-      m.phase = 'playing';
+  return args.token;
+}
+function nameArg(args) {
+  if (args.name === undefined) return undefined;
+  if (typeof args.name !== 'string' || args.name.length > 64) badArgs();
+  return args.name;
+}
+function matchIdArg(args) {
+  if (!Number.isInteger(args.matchId) || args.matchId <= 0) badArgs();
+  return args.matchId;
+}
+
+// ---------- actions (same names, same replies as online) ----------
+const Actions = {
+  joinRandom(args) {
+    const hash = hashToken(tokenArg(args));
+    const name = nameArg(args);
+    const now = Date.now();
+
+    const existing = resumable(hash);
+    if (existing && existing.row.status === 'playing') {
+      touch(existing.row, existing.seat, now);
+      return toState(existing.row, existing.seat, now);
     }
-    sendMatch(m);
-  }, 1100);
-}
-
-function resetMatch(m) {
-  m.pools = [10, 10]; m.lives = [3, 3]; m.bids = [null, null];
-  m.history = []; m.phase = 'playing'; m.reveal = null;
-  m.winner = null; m.rematch = [false, false]; m.streakApplied = false;
-}
-
-// Pair a waiting player (currently in a CPU match) with a newcomer.
-function pairWith(waitingPid, newPid) {
-  const wp = players.get(waitingPid);
-  const old = wp && matches.get(wp.matchId);
-  if (old) matches.delete(old.id);
-  const m = newMatch('human', waitingPid, newPid, null, old ? old.code : null);
-  sendMatch(m);
-  return m;
-}
-
-function join(mode, code, name) {
-  const pid = uid();
-  players.set(pid, { id: pid, name: validName(name) ? name : '', matchId: null, res: null, disconnectedAt: null });
-  if (mode === 'room') {
-    const waitingPid = roomWaiting.get(code);
-    if (waitingPid && waitingPid !== pid && players.has(waitingPid)) {
-      roomWaiting.delete(code);
-      pairWith(waitingPid, pid);
-    } else {
-      roomWaiting.set(code, pid);
-      newMatch('cpu', pid, 'CPU', 'room', code);
+    if (existing && existing.row.code === null) {
+      // Already queued for a random match; complete it if
+      // someone older is waiting too, else keep waiting there.
+      touch(existing.row, existing.seat, now);
+      const matched = tryMatchWaiting(existing.row, hash, now);
+      if (matched) return toState(matched.row, matched.seat, now);
+      return toState(existing.row, existing.seat, now);
     }
-  } else { // random
-    if (randomWaiting && randomWaiting !== pid && players.has(randomWaiting)) {
-      const wp = randomWaiting; randomWaiting = null;
-      pairWith(wp, pid);
-    } else {
-      randomWaiting = pid;
-      newMatch('cpu', pid, 'CPU', 'random', null);
-    }
-  }
-  return pid;
-}
+    // A leftover private room gives way to the random queue.
+    dropOwnWaiting(hash);
 
-function leave(pid) {
-  if (randomWaiting === pid) randomWaiting = null;
-  for (const [code, wp] of roomWaiting) if (wp === pid) roomWaiting.delete(code);
-  const p = players.get(pid);
-  if (p && p.matchId) {
-    const m = matches.get(p.matchId);
-    if (m && m.type === 'cpu') matches.delete(m.id);
-    else if (m) sendMatch(m);
-  }
-}
+    // Sweep abandoned queue entries and long-finished matches.
+    for (const row of [...matches.values()]) {
+      if (
+        row.status === 'waiting' &&
+        row.code === null &&
+        row.p1SeenAt < now - 60_000
+      ) {
+        matches.delete(row.id);
+      } else if (
+        row.status === 'finished' &&
+        row.updatedAt < now - 7 * 24 * 3600_000
+      ) {
+        matches.delete(row.id);
+      }
+    }
+
+    const candidates = [...matches.values()]
+      .filter(
+        (r) =>
+          r.status === 'waiting' &&
+          r.code === null &&
+          r.p2Token === null &&
+          r.p1Token !== hash &&
+          r.p1SeenAt > now - QUEUE_FRESH_MS,
+      )
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, 5);
+
+    for (const candidate of candidates) {
+      if (candidate.p2Token === null && candidate.status === 'waiting') {
+        candidate.p2Token = hash;
+        candidate.p2Name = cleanName(name);
+        candidate.p2SeenAt = now;
+        candidate.status = 'playing';
+        candidate.updatedAt = now;
+        return toState(candidate, 'p2', now);
+      }
+    }
+
+    const row = newMatch(hash, cleanName(name), null, now);
+    return toState(row, 'p1', now);
+  },
+
+  createRoom(args) {
+    const hash = hashToken(tokenArg(args));
+    const name = nameArg(args);
+    const now = Date.now();
+
+    const existing = resumable(hash);
+    if (existing && existing.row.status === 'playing') {
+      touch(existing.row, existing.seat, now);
+      return toState(existing.row, existing.seat, now);
+    }
+    if (existing && existing.row.code !== null) {
+      touch(existing.row, existing.seat, now);
+      return toState(existing.row, existing.seat, now);
+    }
+    dropOwnWaiting(hash);
+
+    for (let attempt = 0; attempt < 40; attempt++) {
+      let code = '';
+      const bytes = crypto.randomBytes(4);
+      for (const b of bytes) code += CODE_CHARS[b % CODE_CHARS.length];
+      const clash = [...matches.values()].filter((r) => r.code === code);
+      if (clash.some((r) => r.status !== 'finished')) continue;
+      // Only finished rooms hold this code: free it for reuse.
+      for (const row of clash) matches.delete(row.id);
+      const row = newMatch(hash, cleanName(name), code, now);
+      return toState(row, 'p1', now);
+    }
+    return { ok: false, error: '部屋を作れませんでした' };
+  },
+
+  joinRoom(args) {
+    const hash = hashToken(tokenArg(args));
+    const name = nameArg(args);
+    if (typeof args.code !== 'string' || !/^\d{4}$/.test(args.code.trim())) {
+      badArgs();
+    }
+    const now = Date.now();
+    const code = args.code.trim();
+
+    // Throttle guessing: sweep old failures, then check this
+    // token's misses and the global miss rate before answering.
+    roomJoinAttempts = roomJoinAttempts.filter(
+      (r) => r.createdAt >= now - JOIN_FAIL_WINDOW_MS,
+    );
+    const recent = roomJoinAttempts.filter(
+      (r) => r.createdAt > now - JOIN_FAIL_WINDOW_MS,
+    );
+    const myFails = recent.filter((r) => r.tokenHash === hash).length;
+    const globalFails = recent.filter(
+      (r) => r.createdAt > now - JOIN_GLOBAL_WINDOW_MS,
+    ).length;
+    if (myFails >= JOIN_FAIL_LIMIT || globalFails >= JOIN_GLOBAL_FAIL_LIMIT) {
+      return { ok: false, error: '試行回数が多すぎます。しばらく待ってください' };
+    }
+    const fail = (error) => {
+      roomJoinAttempts.push({ tokenHash: hash, createdAt: now });
+      return { ok: false, error };
+    };
+
+    const rows = [...matches.values()].filter((r) => r.code === code);
+    const room = rows.find((r) => r.status !== 'finished') ?? rows[0];
+    if (!room) return fail('部屋が見つかりません');
+
+    const seat = seatOf(room, hash);
+    if (seat) {
+      touch(room, seat, now);
+      return toState(room, seat, now);
+    }
+    if (room.status === 'finished') {
+      return fail('この対戦は終わっています');
+    }
+    if (room.p2Token !== null) {
+      return fail('部屋は満員です');
+    }
+    if (now - room.p1SeenAt > ROOM_HOST_FRESH_MS) {
+      return fail('部屋が見つかりません');
+    }
+
+    if (room.p2Token !== null || room.status !== 'waiting') {
+      return fail('部屋は満員です');
+    }
+    room.p2Token = hash;
+    room.p2Name = cleanName(name);
+    room.p2SeenAt = now;
+    room.status = 'playing';
+    room.updatedAt = now;
+    roomJoinAttempts = roomJoinAttempts.filter((r) => r.tokenHash !== hash);
+    dropOwnWaiting(hash, room.id);
+    return toState(room, 'p2', now);
+  },
+
+  getState(args) {
+    const hash = hashToken(tokenArg(args));
+    const matchId = matchIdArg(args);
+    const now = Date.now();
+    const row = matches.get(matchId) ?? null;
+    const seat = row ? seatOf(row, hash) : null;
+    if (!row || !seat) return { ok: false, error: '対戦が見つかりません' };
+    touch(row, seat, now);
+    const matched = tryMatchWaiting(row, hash, now);
+    if (matched) return toState(matched.row, matched.seat, now);
+    return toState(row, seat, now);
+  },
+
+  submitBid(args) {
+    const hash = hashToken(tokenArg(args));
+    const matchId = matchIdArg(args);
+    if (!Number.isInteger(args.round) || args.round <= 0) badArgs();
+    if (!Number.isInteger(args.bid) || args.bid < 0 || args.bid > POINTS) {
+      badArgs();
+    }
+    const now = Date.now();
+    const row = matches.get(matchId) ?? null;
+    const seat = row ? seatOf(row, hash) : null;
+    if (!row || !seat) return { ok: false, error: '対戦が見つかりません' };
+    touch(row, seat, now);
+
+    if (row.status !== 'playing' || row.round !== args.round) {
+      // Stale round (already judged, or the game ended): report
+      // the current state instead of applying anything twice.
+      return toState(row, seat, now);
+    }
+    const myPool = seat === 'p1' ? row.p1Pool : row.p2Pool;
+    const myBid = seat === 'p1' ? row.p1Bid : row.p2Bid;
+    if (myBid !== null) return toState(row, seat, now); // already locked in
+    const valid = myPool > 0 ? args.bid >= 1 && args.bid <= myPool : args.bid === 0;
+    if (!valid) return { ok: false, error: 'その数字は出せません' };
+
+    if (seat === 'p1') row.p1Bid = args.bid;
+    else row.p2Bid = args.bid;
+    row.updatedAt = now;
+
+    if (row.p1Bid === null || row.p2Bid === null) {
+      return toState(row, seat, now);
+    }
+
+    // Both numbers are in: judge the exchange.
+    const p1Bid = row.p1Bid;
+    const p2Bid = row.p2Bid;
+    row.p1Pool -= p1Bid;
+    row.p2Pool -= p2Bid;
+    if (p1Bid > p2Bid) row.p2Life -= 1;
+    else if (p2Bid > p1Bid) row.p1Life -= 1;
+
+    let status = 'playing';
+    let winner = null;
+    let endReason = null;
+    if (row.p1Life <= 0 || row.p2Life <= 0) {
+      status = 'finished';
+      winner = row.p1Life <= 0 ? 'p2' : 'p1';
+      endReason = 'life';
+    } else if (row.p1Pool <= 0 && row.p2Pool <= 0) {
+      status = 'finished';
+      winner =
+        row.p1Life === row.p2Life ? 'draw' : row.p1Life > row.p2Life ? 'p1' : 'p2';
+      endReason = 'pool';
+    }
+
+    row.p1Bid = null;
+    row.p2Bid = null;
+    row.revealSeq += 1;
+    row.revealP1Bid = p1Bid;
+    row.revealP2Bid = p2Bid;
+    row.revealRound = row.round;
+    row.round += 1;
+    row.status = status;
+    row.winner = winner;
+    row.endReason = endReason;
+    row.updatedAt = now;
+    if (status === 'finished' && winner && endReason) {
+      recordResult(row, winner, endReason, now);
+    }
+    return toState(row, seat, now);
+  },
+
+  leaveMatch(args) {
+    const hash = hashToken(tokenArg(args));
+    const matchId = matchIdArg(args);
+    const now = Date.now();
+    const row = matches.get(matchId) ?? null;
+    const seat = row ? seatOf(row, hash) : null;
+    if (row && seat) {
+      if (row.status === 'waiting') {
+        matches.delete(row.id);
+      } else if (row.status === 'playing') {
+        row.status = 'finished';
+        row.winner = seat === 'p1' ? 'p2' : 'p1';
+        row.endReason = 'left';
+        row.updatedAt = now;
+        recordResult(row, row.winner, 'left', now);
+      }
+    }
+    return { ok: true };
+  },
+
+  requestRematch(args) {
+    const hash = hashToken(tokenArg(args));
+    const matchId = matchIdArg(args);
+    const now = Date.now();
+    const row = matches.get(matchId) ?? null;
+    const seat = row ? seatOf(row, hash) : null;
+    if (!row || !seat) return { ok: false, error: '対戦が見つかりません' };
+    touch(row, seat, now);
+    if (row.status !== 'finished' || row.p2Token === null) {
+      return toState(row, seat, now);
+    }
+
+    if (seat === 'p1') row.p1Rematch = 1;
+    else row.p2Rematch = 1;
+    row.updatedAt = now;
+
+    if (row.p1Rematch === 1 && row.p2Rematch === 1) {
+      row.status = 'playing';
+      row.round = 1;
+      row.p1Pool = POINTS;
+      row.p2Pool = POINTS;
+      row.p1Life = LIFE;
+      row.p2Life = LIFE;
+      row.p1Bid = null;
+      row.p2Bid = null;
+      row.revealSeq += 1;
+      row.revealP1Bid = null;
+      row.revealP2Bid = null;
+      row.revealRound = null;
+      row.winner = null;
+      row.endReason = null;
+      row.p1Rematch = 0;
+      row.p2Rematch = 0;
+      row.updatedAt = now;
+    }
+    return toState(row, seat, now);
+  },
+
+  claimTimeout(args) {
+    const hash = hashToken(tokenArg(args));
+    const matchId = matchIdArg(args);
+    const now = Date.now();
+    const row = matches.get(matchId) ?? null;
+    const seat = row ? seatOf(row, hash) : null;
+    if (!row || !seat) return { ok: false, error: '対戦が見つかりません' };
+    touch(row, seat, now);
+    const oppSeenAt = seat === 'p1' ? row.p2SeenAt : row.p1SeenAt;
+    if (
+      row.status !== 'playing' ||
+      oppSeenAt === null ||
+      now - oppSeenAt < TIMEOUT_MS
+    ) {
+      return toState(row, seat, now);
+    }
+    row.status = 'finished';
+    row.winner = seat;
+    row.endReason = 'timeout';
+    row.updatedAt = now;
+    recordResult(row, seat, 'timeout', now);
+    return toState(row, seat, now);
+  },
+
+  getRanking(args) {
+    return rankingFor(hashToken(tokenArg(args)));
+  },
+
+  setRankingName(args) {
+    const hash = hashToken(tokenArg(args));
+    if (typeof args.name !== 'string' || !/^[A-Z]{3}$/.test(args.name.trim())) {
+      badArgs();
+    }
+    const now = Date.now();
+    const existing = rankings.get(hash);
+    rankings.set(hash, {
+      tokenHash: hash,
+      name: args.name.trim(),
+      currentStreak: existing?.currentStreak ?? 0,
+      bestStreak: existing?.bestStreak ?? 0,
+      updatedAt: now,
+    });
+    saveRankings();
+    return rankingFor(hash);
+  },
+};
 
 // ---------- HTTP ----------
 function json(res, code, obj) {
@@ -232,119 +687,88 @@ function json(res, code, obj) {
   res.end(body);
 }
 function readBody(req) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 10000) req.destroy(); });
-    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch (e) { resolve({}); } });
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > 10000) {
+        req.destroy();
+        reject(new Error('body too large'));
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(data || '{}'));
+      } catch (e) {
+        resolve({});
+      }
+    });
+    req.on('error', reject);
   });
 }
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+};
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
 
-  if (pathname === '/api/ranking') return json(res, 200, { ranking: rankingList() });
-
-  if (pathname === '/api/join' && req.method === 'POST') {
-    const b = await readBody(req);
-    const mode = b.mode === 'room' ? 'room' : 'random';
-    const code = mode === 'room' ? String(b.code || '') : null;
-    if (mode === 'room' && !/^\d{4}$/.test(code)) return json(res, 400, { error: 'code must be 4 digits' });
-    const pid = join(mode, code, b.name);
-    return json(res, 200, viewFor(pid));
-  }
-
-  if (pathname === '/api/events') {
-    const pid = url.searchParams.get('playerId');
-    const p = players.get(pid);
-    if (!p) { res.writeHead(404); return res.end(); }
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-    p.res = res; p.disconnectedAt = null;
-    const m = matches.get(p.matchId);
-    if (m && m.claimTimer) { clearTimeout(m.claimTimer); m.claimTimer = null; }
-    send(pid);
-    if (m) sendMatch(m);
-    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) {} }, 25000);
-    req.on('close', () => {
-      clearInterval(ping);
-      if (p.res === res) p.res = null;
-      p.disconnectedAt = Date.now();
-      const mm = matches.get(p.matchId);
-      if (mm && mm.type === 'human' && mm.phase !== 'ended') {
-        sendMatch(mm);
-        // 45s absence -> opponent wins by claim
-        mm.claimTimer = setTimeout(() => {
-          if (!p.res && mm.phase !== 'ended') {
-            mm.winner = 1 - mm.players.indexOf(pid);
-            mm.phase = 'ended';
-            applyStreaks(mm);
-            sendMatch(mm);
-          }
-        }, 45000);
-      }
-    });
-    return;
-  }
-
-  if (pathname === '/api/move' && req.method === 'POST') {
-    const b = await readBody(req);
-    const p = players.get(b.playerId);
-    if (!p) return json(res, 404, { error: 'no player' });
-    const m = matches.get(p.matchId);
-    if (!m || m.phase !== 'playing') return json(res, 409, { error: 'not playing' });
-    const i = m.players.indexOf(b.playerId);
-    const bid = Math.floor(Number(b.bid));
-    const maxBid = m.pools[i];
-    if (!Number.isFinite(bid) || bid < 0 || bid > maxBid || (maxBid > 0 && bid < 1)) {
-      return json(res, 400, { error: 'bad bid' });
+  // The client's action endpoint, same shape as the online host:
+  // POST { action, args } -> { data: result }
+  if (pathname === '/actions' && req.method === 'POST') {
+    try {
+      const body = await readBody(req);
+      const handler =
+        typeof body.action === 'string' ? Actions[body.action] : undefined;
+      if (!handler) return json(res, 404, { error: 'unknown action' });
+      const data = handler(body.args ?? {});
+      return json(res, 200, { data });
+    } catch (err) {
+      return json(res, err.status ?? 500, { error: err.message ?? 'error' });
     }
-    if (m.bids[i] !== null) return json(res, 409, { error: 'already submitted' });
-    m.bids[i] = bid;
-    if (m.type === 'cpu') m.bids[1] = cpuBid(m); // decided from history only, never sees your bid
-    if (m.bids[0] !== null && m.bids[1] !== null) resolveRound(m);
-    else sendMatch(m);
-    return json(res, 200, viewFor(b.playerId));
   }
 
-  if (pathname === '/api/rematch' && req.method === 'POST') {
-    const b = await readBody(req);
-    const p = players.get(b.playerId);
-    if (!p) return json(res, 404, { error: 'no player' });
-    const m = matches.get(p.matchId);
-    if (!m || m.phase !== 'ended') return json(res, 409, { error: 'not ended' });
-    const i = m.players.indexOf(b.playerId);
-    m.rematch[i] = true;
-    if (m.type === 'cpu' || (m.rematch[0] && m.rematch[1])) resetMatch(m);
-    sendMatch(m);
-    return json(res, 200, viewFor(b.playerId));
+  if (pathname === '/healthz') return json(res, 200, { ok: true });
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204);
+    return res.end();
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405);
+    return res.end();
   }
 
-  if (pathname === '/api/name' && req.method === 'POST') {
-    const b = await readBody(req);
-    const p = players.get(b.playerId);
-    if (!p) return json(res, 404, { error: 'no player' });
-    if (!validName(b.name)) return json(res, 400, { error: 'name must be 3 uppercase letters' });
-    p.name = b.name;
-    sendMatch(matches.get(p.matchId) || { players: [b.playerId] });
-    return json(res, 200, viewFor(b.playerId));
-  }
-
-  if (pathname === '/api/leave' && req.method === 'POST') {
-    const b = await readBody(req);
-    leave(b.playerId);
-    return json(res, 200, { ok: true });
-  }
-
-  // static files
+  // Static files (the built client). Hashed assets may be cached
+  // forever; the page itself is always revalidated.
   const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
   const file = path.normalize(path.join(PUBLIC, rel));
-  if (!file.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
+  if (!file.startsWith(PUBLIC + path.sep) && file !== path.join(PUBLIC, 'index.html')) {
+    res.writeHead(403);
+    return res.end();
+  }
   fs.readFile(file, (err, data) => {
-    if (err) { res.writeHead(404); return res.end('not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
-    res.end(data);
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('not found');
+    }
+    const ext = path.extname(file);
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control':
+        ext === '.html'
+          ? 'no-cache'
+          : 'public, max-age=31536000, immutable',
+    });
+    res.end(req.method === 'HEAD' ? undefined : data);
   });
 });
 
