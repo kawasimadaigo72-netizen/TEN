@@ -1,0 +1,12 @@
+# Render Blueprint — TEN (free tier)
+# Render dashboard: New + -> Blueprint -> select this repo -> Apply
+services:
+  - type: web
+    name: ten
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
