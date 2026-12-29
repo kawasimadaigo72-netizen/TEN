@@ -429,8 +429,10 @@ function newMatch(hash, name, code, now) {
     p2Life: LIFE,
     p1Bid: null,
     p2Bid: null,
-    // Priority (initiative): the side that lost the previous
-    // exchange wins a tie. Null until someone loses one.
+    // Priority (the square): held by the side that lost the
+    // last decisive exchange. It only breaks the final tie
+    // when both pools are empty and life is equal. Null until
+    // someone loses an exchange.
     priority: null,
     revealSeq: 0,
     revealP1Bid: null,
@@ -765,13 +767,12 @@ const Actions = {
     const priorityBefore = row.priority ?? null;
     row.p1Pool -= p1Bid;
     row.p2Pool -= p2Bid;
-    // A tie goes to the side that lost the previous exchange
-    // (priority); the opening tie is a plain draw. Whoever
-    // loses this exchange holds priority for the next one.
+    // The bigger number wins the exchange; the loser drops
+    // 1 life and gains the square. A tie is a draw on the
+    // spot: no life is lost and the square does not move.
     let exchangeWinner = null;
     if (p1Bid > p2Bid) exchangeWinner = 'p1';
     else if (p2Bid > p1Bid) exchangeWinner = 'p2';
-    else if (priorityBefore !== null) exchangeWinner = priorityBefore;
     if (exchangeWinner === 'p1') {
       row.p2Life -= 1;
       row.priority = 'p2';
@@ -783,10 +784,14 @@ const Actions = {
     let status = 'playing';
     let winner = null;
     let endReason = null;
-    // The match runs until both pools are empty — life hitting
-    // zero does not end it early. Then more life wins; equal
-    // life goes to the priority holder, else a draw.
-    if (row.p1Pool <= 0 && row.p2Pool <= 0) {
+    // Life hitting zero ends the match at once. Otherwise,
+    // once both pools are empty, more life wins; equal life
+    // goes to the square holder, else a draw.
+    if (row.p1Life <= 0 || row.p2Life <= 0) {
+      status = 'finished';
+      winner = row.p1Life <= 0 ? 'p2' : 'p1';
+      endReason = 'life';
+    } else if (row.p1Pool <= 0 && row.p2Pool <= 0) {
       status = 'finished';
       winner =
         row.p1Life !== row.p2Life
