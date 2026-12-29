@@ -453,7 +453,7 @@ function newMatch(hash, name, code, now) {
 
 // Count a finished online match into both players' win streaks.
 // A draw keeps a streak alive and only a loss ends it. A win by
-// play (life or pool) extends one; a win because the opponent
+// play (pool) extends one; a win because the opponent
 // left or timed out keeps the streak without extending it, so
 // abandoning a game cannot farm the ranking.
 async function recordResult(row, winner, endReason, now) {
@@ -783,14 +783,19 @@ const Actions = {
     let status = 'playing';
     let winner = null;
     let endReason = null;
-    if (row.p1Life <= 0 || row.p2Life <= 0) {
-      status = 'finished';
-      winner = row.p1Life <= 0 ? 'p2' : 'p1';
-      endReason = 'life';
-    } else if (row.p1Pool <= 0 && row.p2Pool <= 0) {
+    // The match runs until both pools are empty — life hitting
+    // zero does not end it early. Then more life wins; equal
+    // life goes to the priority holder, else a draw.
+    if (row.p1Pool <= 0 && row.p2Pool <= 0) {
       status = 'finished';
       winner =
-        row.p1Life === row.p2Life ? 'draw' : row.p1Life > row.p2Life ? 'p1' : 'p2';
+        row.p1Life !== row.p2Life
+          ? row.p1Life > row.p2Life
+            ? 'p1'
+            : 'p2'
+          : row.priority !== null
+            ? row.priority
+            : 'draw';
       endReason = 'pool';
     }
 
