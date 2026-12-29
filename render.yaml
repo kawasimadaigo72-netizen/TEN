@@ -10,3 +10,7 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "20"
+      # Neon Postgres connection string for the persistent ranking.
+      # Set the value in the Render dashboard; never commit it.
+      - key: DATABASE_URL
+        sync: false

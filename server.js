@@ -11,8 +11,10 @@
 // server-side judging, a committed number never sent to the
 // opponent until both sides are in, reconnect by device token,
 // rematch, timeout claim, and the win-streak ranking. Only the
-// storage differs: matches live in memory and rankings in
-// rankings.json, instead of the online version's database.
+// storage differs: matches live in memory, and rankings live
+// in Neon Postgres when DATABASE_URL is set (so they survive
+// restarts on hosts with an ephemeral filesystem), otherwise
+// in rankings.json next to this file.
 //
 // Dependency-free Node.js (standard library only).
 // Start: node server.js   (PORT env var respected, default 3000)
@@ -42,46 +44,214 @@ const JOIN_GLOBAL_FAIL_LIMIT = 60;
 const JOIN_GLOBAL_WINDOW_MS = 60_000;
 const ROOM_HOST_FRESH_MS = 15 * 60_000;
 
-// ---------- storage (in memory; rankings also on disk) ----------
+// ---------- storage (matches in memory; rankings in Neon or on disk) ----------
 const matches = new Map(); // id -> match row, same fields as online
 let nextMatchId = 1;
 let roomJoinAttempts = []; // { tokenHash, createdAt }
 const rankings = new Map(); // tokenHash -> { tokenHash, name, currentStreak, bestStreak, updatedAt }
 
-try {
-  const saved = JSON.parse(fs.readFileSync(RANK_FILE, 'utf8'));
-  if (Array.isArray(saved)) {
-    for (const r of saved) {
-      if (r && typeof r.tokenHash === 'string') {
-        rankings.set(r.tokenHash, {
-          tokenHash: r.tokenHash,
-          name: typeof r.name === 'string' ? r.name : null,
-          currentStreak: Number(r.currentStreak) || 0,
-          bestStreak: Number(r.bestStreak) || 0,
-          updatedAt: Number(r.updatedAt) || 0,
-        });
-      }
-    }
-  } else if (saved && typeof saved === 'object') {
-    // Legacy format from the earlier external build: name -> streak.
-    for (const [name, streak] of Object.entries(saved)) {
-      if (/^[A-Z]{3}$/.test(name) && Number(streak) > 0) {
-        rankings.set('legacy:' + name, {
-          tokenHash: 'legacy:' + name,
-          name,
-          currentStreak: Number(streak),
-          bestStreak: Number(streak),
-          updatedAt: 0,
-        });
-      }
-    }
-  }
-} catch (e) { /* no rankings yet */ }
+// When DATABASE_URL points at Neon, rankings persist in Postgres
+// through Neon's SQL-over-HTTP endpoint — no driver package
+// needed, just fetch. The connection string itself is only ever
+// read from the environment and sent back to Neon in a header.
+const DATABASE_URL = process.env.DATABASE_URL || null;
+// Override for tests / local mocks of the Neon endpoint.
+const NEON_SQL_URL = process.env.NEON_SQL_URL || null;
+let rankingsLoadedFromDb = false;
+let rankingWriteQueue = Promise.resolve();
 
-function saveRankings() {
+function neonSqlEndpoint() {
+  if (NEON_SQL_URL) return NEON_SQL_URL;
+  const host = new URL(DATABASE_URL).hostname;
+  // Same derivation as @neondatabase/serverless: the HTTP query
+  // endpoint lives on api.<rest-of-host>.
+  const rest = host.split('.').slice(1).join('.');
+  return 'https://api.' + rest + '/sql';
+}
+
+async function neonQuery(query, params = []) {
+  const res = await fetch(neonSqlEndpoint(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Neon-Connection-String': DATABASE_URL,
+    },
+    body: JSON.stringify({ query, params }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(
+      'Neon query failed (' + res.status + '): ' +
+        (body && body.message ? body.message : 'unknown error'),
+    );
+  }
+  return body.rows ?? [];
+}
+
+function loadRankingsFromFile() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(RANK_FILE, 'utf8'));
+    if (Array.isArray(saved)) {
+      for (const r of saved) {
+        if (r && typeof r.tokenHash === 'string') {
+          rankings.set(r.tokenHash, {
+            tokenHash: r.tokenHash,
+            name: typeof r.name === 'string' ? r.name : null,
+            currentStreak: Number(r.currentStreak) || 0,
+            bestStreak: Number(r.bestStreak) || 0,
+            updatedAt: Number(r.updatedAt) || 0,
+          });
+        }
+      }
+    } else if (saved && typeof saved === 'object') {
+      // Legacy format from the earlier external build: name -> streak.
+      for (const [name, streak] of Object.entries(saved)) {
+        if (/^[A-Z]{3}$/.test(name) && Number(streak) > 0) {
+          rankings.set('legacy:' + name, {
+            tokenHash: 'legacy:' + name,
+            name,
+            currentStreak: Number(streak),
+            bestStreak: Number(streak),
+            updatedAt: 0,
+          });
+        }
+      }
+    }
+  } catch (e) { /* no rankings yet */ }
+}
+
+async function initRankings() {
+  if (!DATABASE_URL) {
+    loadRankingsFromFile();
+    return;
+  }
+  try {
+    await neonQuery(
+      'CREATE TABLE IF NOT EXISTS ten_rankings (' +
+        'token_hash text PRIMARY KEY, ' +
+        'name text, ' +
+        'current_streak integer NOT NULL DEFAULT 0, ' +
+        'best_streak integer NOT NULL DEFAULT 0, ' +
+        'updated_at bigint NOT NULL DEFAULT 0)',
+    );
+    const rows = await neonQuery(
+      'SELECT token_hash, name, current_streak, best_streak, updated_at ' +
+        'FROM ten_rankings',
+    );
+    for (const r of rows) {
+      rankings.set(r.token_hash, {
+        tokenHash: r.token_hash,
+        name: typeof r.name === 'string' ? r.name : null,
+        currentStreak: Number(r.current_streak) || 0,
+        bestStreak: Number(r.best_streak) || 0,
+        updatedAt: Number(r.updated_at) || 0,
+      });
+    }
+    rankingsLoadedFromDb = true;
+    if (rankings.size === 0) {
+      // First run against a fresh database: carry over any
+      // rankings.json sitting next to the server, if present.
+      loadRankingsFromFile();
+      for (const row of rankings.values()) queueRankingWrite(row);
+      await rankingWriteQueue;
+    }
+    console.log('TEN rankings: Neon Postgres (' + rankings.size + ' rows)');
+  } catch (err) {
+    // Keep the game up; getRanking retries the load. Never log
+    // the connection string.
+    console.error('TEN rankings: Neon load failed:', err.message);
+    loadRankingsFromFile();
+  }
+}
+
+// Refresh the cache from Neon (after any queued writes land),
+// so what the ranking screen shows is what actually persisted.
+async function refreshRankingsFromDb() {
+  if (!DATABASE_URL) return;
+  await rankingWriteQueue;
+  if (!rankingsLoadedFromDb) {
+    await initRankings();
+    return;
+  }
+  try {
+    const rows = await neonQuery(
+      'SELECT token_hash, name, current_streak, best_streak, updated_at ' +
+        'FROM ten_rankings',
+    );
+    rankings.clear();
+    for (const r of rows) {
+      rankings.set(r.token_hash, {
+        tokenHash: r.token_hash,
+        name: typeof r.name === 'string' ? r.name : null,
+        currentStreak: Number(r.current_streak) || 0,
+        bestStreak: Number(r.best_streak) || 0,
+        updatedAt: Number(r.updated_at) || 0,
+      });
+    }
+  } catch (err) {
+    console.error('TEN rankings: Neon refresh failed:', err.message);
+  }
+}
+
+function queueRankingWrite(row) {
+  if (!DATABASE_URL) return Promise.resolve();
+  const snapshot = { ...row };
+  rankingWriteQueue = rankingWriteQueue.then(async () => {
+    try {
+      await neonQuery(
+        'INSERT INTO ten_rankings ' +
+          '(token_hash, name, current_streak, best_streak, updated_at) ' +
+          'VALUES ($1, $2, $3, $4, $5) ' +
+          'ON CONFLICT (token_hash) DO UPDATE SET ' +
+          'name = EXCLUDED.name, ' +
+          'current_streak = EXCLUDED.current_streak, ' +
+          'best_streak = EXCLUDED.best_streak, ' +
+          'updated_at = EXCLUDED.updated_at',
+        [
+          snapshot.tokenHash,
+          snapshot.name,
+          snapshot.currentStreak,
+          snapshot.bestStreak,
+          snapshot.updatedAt,
+        ],
+      );
+    } catch (err) {
+      console.error('TEN rankings: Neon write failed:', err.message);
+    }
+  });
+  return rankingWriteQueue;
+}
+
+// Persist the given ranking rows: Neon when configured, else
+// rankings.json. Resolves once the write has landed (or failed
+// and been logged — a ranking write must not break a match).
+function saveRankings(rows) {
+  if (DATABASE_URL) {
+    for (const row of rows) queueRankingWrite(row);
+    return rankingWriteQueue;
+  }
   try {
     fs.writeFileSync(RANK_FILE, JSON.stringify([...rankings.values()]));
   } catch (e) { /* read-only fs: keep in memory */ }
+  return Promise.resolve();
+}
+
+// Everyone on the ranking gets a name: players who never picked
+// one are given a random three letters, fixed on their record
+// until they change it themselves.
+function ensureRankingName(row) {
+  if (row.name && /^[A-Z]{3}$/.test(row.name)) return false;
+  const taken = new Set(
+    [...rankings.values()].map((r) => r.name).filter(Boolean),
+  );
+  let name = '';
+  do {
+    name = '';
+    const bytes = crypto.randomBytes(3);
+    for (const b of bytes) name += String.fromCharCode(65 + (b % 26));
+  } while (taken.has(name));
+  row.name = name;
+  return true;
 }
 
 // ---------- helpers, same as the online server ----------
@@ -282,27 +452,33 @@ function newMatch(hash, name, code, now) {
 }
 
 // Count a finished online match into both players' win streaks.
-// A draw keeps a streak alive and only a loss ends it; only a
-// win by play (life or pool) extends one, so abandoning a game
-// cannot farm the ranking.
-function recordResult(row, winner, endReason, now) {
+// A draw keeps a streak alive and only a loss ends it. A win by
+// play (life or pool) extends one; a win because the opponent
+// left or timed out keeps the streak without extending it, so
+// abandoning a game cannot farm the ranking.
+async function recordResult(row, winner, endReason, now) {
+  const changed = [];
   const apply = (tokenHash, outcome) => {
     if (!tokenHash) return;
     const existing = rankings.get(tokenHash);
     const current =
-      outcome === 'draw'
+      outcome === 'draw' ||
+      (outcome === 'win' && endReason !== 'life' && endReason !== 'pool')
         ? (existing?.currentStreak ?? 0)
-        : outcome === 'win' && (endReason === 'life' || endReason === 'pool')
+        : outcome === 'win'
           ? (existing?.currentStreak ?? 0) + 1
           : 0;
     const best = Math.max(existing?.bestStreak ?? 0, current);
-    rankings.set(tokenHash, {
+    const entry = {
       tokenHash,
       name: existing?.name ?? null,
       currentStreak: current,
       bestStreak: best,
       updatedAt: now,
-    });
+    };
+    ensureRankingName(entry);
+    rankings.set(tokenHash, entry);
+    changed.push(entry);
   };
   if (winner === 'draw') {
     apply(row.p1Token, 'draw');
@@ -311,26 +487,45 @@ function recordResult(row, winner, endReason, now) {
     apply(winner === 'p1' ? row.p1Token : row.p2Token, 'win');
     apply(winner === 'p1' ? row.p2Token : row.p1Token, 'lose');
   }
-  saveRankings();
+  await saveRankings(changed);
 }
 
-function rankingFor(hash) {
+async function rankingFor(hash) {
+  await refreshRankingsFromDb();
+  // Name anyone who reached the board (or is asking) without one.
+  const unnamed = [...rankings.values()].filter(
+    (r) => r.bestStreak > 0 || r.tokenHash === hash,
+  );
+  const renamed = unnamed.filter((r) => ensureRankingName(r));
+  if (renamed.length) await saveRankings(renamed);
   const rows = [...rankings.values()]
-    .filter((r) => r.name !== null && r.bestStreak > 0)
+    .filter((r) => r.bestStreak > 0)
     .sort((a, b) => b.bestStreak - a.bestStreak || a.updatedAt - b.updatedAt)
     .slice(0, 10);
-  const me = rankings.get(hash);
+  let me = rankings.get(hash);
+  if (!me) {
+    me = {
+      tokenHash: hash,
+      name: null,
+      currentStreak: 0,
+      bestStreak: 0,
+      updatedAt: Date.now(),
+    };
+    ensureRankingName(me);
+    rankings.set(hash, me);
+    await saveRankings([me]);
+  }
   return {
     ok: true,
     top: rows.map((r, i) => ({
       rank: i + 1,
-      name: r.name ?? '???',
+      name: r.name,
       streak: r.bestStreak,
     })),
     me: {
-      name: me?.name ?? null,
-      current: me?.currentStreak ?? 0,
-      best: me?.bestStreak ?? 0,
+      name: me.name,
+      current: me.currentStreak,
+      best: me.bestStreak,
     },
   };
 }
@@ -532,7 +727,7 @@ const Actions = {
     return toState(row, seat, now);
   },
 
-  submitBid(args) {
+  async submitBid(args) {
     const hash = hashToken(tokenArg(args));
     const matchId = matchIdArg(args);
     if (!Number.isInteger(args.round) || args.round <= 0) badArgs();
@@ -613,12 +808,12 @@ const Actions = {
     row.endReason = endReason;
     row.updatedAt = now;
     if (status === 'finished' && winner && endReason) {
-      recordResult(row, winner, endReason, now);
+      await recordResult(row, winner, endReason, now);
     }
     return toState(row, seat, now);
   },
 
-  leaveMatch(args) {
+  async leaveMatch(args) {
     const hash = hashToken(tokenArg(args));
     const matchId = matchIdArg(args);
     const now = Date.now();
@@ -632,7 +827,7 @@ const Actions = {
         row.winner = seat === 'p1' ? 'p2' : 'p1';
         row.endReason = 'left';
         row.updatedAt = now;
-        recordResult(row, row.winner, 'left', now);
+        await recordResult(row, row.winner, 'left', now);
       }
     }
     return { ok: true };
@@ -679,7 +874,7 @@ const Actions = {
     return toState(row, seat, now);
   },
 
-  claimTimeout(args) {
+  async claimTimeout(args) {
     const hash = hashToken(tokenArg(args));
     const matchId = matchIdArg(args);
     const now = Date.now();
@@ -699,15 +894,15 @@ const Actions = {
     row.winner = seat;
     row.endReason = 'timeout';
     row.updatedAt = now;
-    recordResult(row, seat, 'timeout', now);
+    await recordResult(row, seat, 'timeout', now);
     return toState(row, seat, now);
   },
 
-  getRanking(args) {
+  async getRanking(args) {
     return rankingFor(hashToken(tokenArg(args)));
   },
 
-  setRankingName(args) {
+  async setRankingName(args) {
     const hash = hashToken(tokenArg(args));
     if (typeof args.name !== 'string' || !/^[A-Z]{3}$/.test(args.name.trim())) {
       badArgs();
@@ -721,7 +916,8 @@ const Actions = {
       bestStreak: existing?.bestStreak ?? 0,
       updatedAt: now,
     });
-    saveRankings();
+    const entry = rankings.get(hash);
+    await saveRankings([entry]);
     return rankingFor(hash);
   },
 };
@@ -776,7 +972,7 @@ const server = http.createServer(async (req, res) => {
       const handler =
         typeof body.action === 'string' ? Actions[body.action] : undefined;
       if (!handler) return json(res, 404, { error: 'unknown action' });
-      const data = handler(body.args ?? {});
+      const data = await handler(body.args ?? {});
       return json(res, 200, { data });
     } catch (err) {
       return json(res, err.status ?? 500, { error: err.message ?? 'error' });
@@ -818,6 +1014,8 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('TEN listening on http://localhost:' + PORT);
+initRankings().then(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log('TEN listening on http://localhost:' + PORT);
+  });
 });
