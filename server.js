@@ -116,6 +116,7 @@ function toState(row, seat, now) {
       life: me ? row.p1Life : row.p2Life,
       bidSubmitted: (me ? row.p1Bid : row.p2Bid) !== null,
       bid: me ? row.p1Bid : row.p2Bid,
+      priority: row.priority === seat,
       rematch: (me ? row.p1Rematch : row.p2Rematch) === 1,
     },
     opp: {
@@ -125,6 +126,7 @@ function toState(row, seat, now) {
       life: me ? row.p2Life : row.p1Life,
       // Only that a card is down — never the number itself.
       bidSubmitted: (me ? row.p2Bid : row.p1Bid) !== null,
+      priority: row.priority === (me ? 'p2' : 'p1'),
       rematch: (me ? row.p2Rematch : row.p1Rematch) === 1,
       awaySec:
         oppPresent && oppSeenAt !== null
@@ -140,6 +142,24 @@ function toState(row, seat, now) {
             round: row.revealRound,
             myBid: me ? row.revealP1Bid : row.revealP2Bid,
             oppBid: me ? row.revealP2Bid : row.revealP1Bid,
+            result:
+              row.revealResult === null
+                ? null
+                : row.revealResult === seat
+                  ? 'me'
+                  : 'opp',
+            priorityBefore:
+              row.revealPriorityBefore === null
+                ? null
+                : row.revealPriorityBefore === seat
+                  ? 'me'
+                  : 'opp',
+            priorityAfter:
+              row.priority === null
+                ? null
+                : row.priority === seat
+                  ? 'me'
+                  : 'opp',
           }
         : null,
     winner:
@@ -239,10 +259,15 @@ function newMatch(hash, name, code, now) {
     p2Life: LIFE,
     p1Bid: null,
     p2Bid: null,
+    // Priority (initiative): the side that lost the previous
+    // exchange wins a tie. Null until someone loses one.
+    priority: null,
     revealSeq: 0,
     revealP1Bid: null,
     revealP2Bid: null,
     revealRound: null,
+    revealResult: null,
+    revealPriorityBefore: null,
     winner: null,
     endReason: null,
     p1Rematch: 0,
@@ -257,16 +282,19 @@ function newMatch(hash, name, code, now) {
 }
 
 // Count a finished online match into both players' win streaks.
-// A loss or draw ends a streak; only a win by play (life or pool)
-// extends one, so abandoning a game cannot farm the ranking.
+// A draw keeps a streak alive and only a loss ends it; only a
+// win by play (life or pool) extends one, so abandoning a game
+// cannot farm the ranking.
 function recordResult(row, winner, endReason, now) {
   const apply = (tokenHash, outcome) => {
     if (!tokenHash) return;
     const existing = rankings.get(tokenHash);
     const current =
-      outcome === 'win' && (endReason === 'life' || endReason === 'pool')
-        ? (existing?.currentStreak ?? 0) + 1
-        : 0;
+      outcome === 'draw'
+        ? (existing?.currentStreak ?? 0)
+        : outcome === 'win' && (endReason === 'life' || endReason === 'pool')
+          ? (existing?.currentStreak ?? 0) + 1
+          : 0;
     const best = Math.max(existing?.bestStreak ?? 0, current);
     rankings.set(tokenHash, {
       tokenHash,
@@ -539,10 +567,23 @@ const Actions = {
     // Both numbers are in: judge the exchange.
     const p1Bid = row.p1Bid;
     const p2Bid = row.p2Bid;
+    const priorityBefore = row.priority ?? null;
     row.p1Pool -= p1Bid;
     row.p2Pool -= p2Bid;
-    if (p1Bid > p2Bid) row.p2Life -= 1;
-    else if (p2Bid > p1Bid) row.p1Life -= 1;
+    // A tie goes to the side that lost the previous exchange
+    // (priority); the opening tie is a plain draw. Whoever
+    // loses this exchange holds priority for the next one.
+    let exchangeWinner = null;
+    if (p1Bid > p2Bid) exchangeWinner = 'p1';
+    else if (p2Bid > p1Bid) exchangeWinner = 'p2';
+    else if (priorityBefore !== null) exchangeWinner = priorityBefore;
+    if (exchangeWinner === 'p1') {
+      row.p2Life -= 1;
+      row.priority = 'p2';
+    } else if (exchangeWinner === 'p2') {
+      row.p1Life -= 1;
+      row.priority = 'p1';
+    }
 
     let status = 'playing';
     let winner = null;
@@ -564,6 +605,8 @@ const Actions = {
     row.revealP1Bid = p1Bid;
     row.revealP2Bid = p2Bid;
     row.revealRound = row.round;
+    row.revealResult = exchangeWinner;
+    row.revealPriorityBefore = priorityBefore;
     row.round += 1;
     row.status = status;
     row.winner = winner;
@@ -620,10 +663,13 @@ const Actions = {
       row.p2Life = LIFE;
       row.p1Bid = null;
       row.p2Bid = null;
+      row.priority = null;
       row.revealSeq += 1;
       row.revealP1Bid = null;
       row.revealP2Bid = null;
       row.revealRound = null;
+      row.revealResult = null;
+      row.revealPriorityBefore = null;
       row.winner = null;
       row.endReason = null;
       row.p1Rematch = 0;
